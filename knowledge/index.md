@@ -10,3 +10,4 @@ description: "Knowledge for the story-kit org devops baseline."
 - [Issue lifecycle](issue-lifecycle.md) - Vendored issue-lifecycle skill pulled from haichi-co/.github, with its declaration and pinned lock.
 - [Org community defaults](community-defaults.md) - Issue forms, PR template, contributing guide and security policy inherited by every story-kit repository.
 - [Org settings](org-settings.md) - Live story-kit organization settings applied outside Git, with who applied them and how to read them back.
+- [Main protection](main-protection.md) - Rulesets and code owners that enforce owner review and integrity on main of story-kit/.github.
