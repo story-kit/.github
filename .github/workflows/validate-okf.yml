@@ -1,0 +1,96 @@
+name: Validate OKF knowledge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'profile/**'
+
+permissions:
+  contents: read
+
+jobs:
+  validate-okf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NPM_CONFIG_MIN_RELEASE_AGE: '7'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Verify Node and npm release-age guard
+        shell: bash
+        run: |
+          node --version
+          npm --version
+          node -e 'if (process.versions.node.split(".")[0] !== "24") process.exit(1)'
+          npm config list --long | grep '^min-release-age = '
+          test "$(npm config get min-release-age)" = '7'
+
+      - name: Install scoped validator dependencies
+        run: npm ci --prefix src/okf --ignore-scripts --no-audit --no-fund
+
+      - name: Check managed workflow dependency pins
+        working-directory: src/okf
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import { readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
+
+          const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+          const paths = execFileSync('git', ['ls-files', '-z', '--', '.github/workflows', 'workflow-templates'], { cwd: root, encoding: 'utf8' })
+            .split('\0').filter(path => /\.ya?ml$/.test(path));
+          function check(node, path, location) {
+            if (!isScalar(node) || typeof node.value !== 'string') throw new Error(`${path}: ${location} is not a literal uses reference`);
+            const ref = node.value;
+            if (ref.startsWith('./')) return; // Same-repository path, not a remote ref.
+            if (!/^[^/@\s]+\/[^/@\s]+(?:\/[^@\s]+)?@[0-9a-f]{40}$/.test(ref) || !/^v\d+\.\d+\.\d+$/.test(node.comment?.trim() ?? '')) {
+              throw new Error(`${path}: ${location} must use a full commit SHA with an upstream version comment: ${ref}`);
+            }
+          }
+          for (const path of paths) {
+            const doc = parseDocument(readFileSync(join(root, path), 'utf8'));
+            const jobs = doc.get('jobs', true);
+            if (doc.errors.length || !isMap(jobs)) throw new Error(`${path}: invalid workflow jobs`);
+            for (const { key, value: job } of jobs.items) {
+              if (!isScalar(key) || !isMap(job)) throw new Error(`${path}: invalid job`);
+              const location = `jobs.${key.value}`;
+              if (job.has('uses')) check(job.get('uses', true), path, `${location}.uses`);
+              if (!job.has('steps')) continue;
+              const steps = job.get('steps', true);
+              if (!isSeq(steps)) throw new Error(`${path}: ${location}.steps is not a sequence`);
+              steps.items.forEach((step, i) => {
+                if (!isMap(step)) throw new Error(`${path}: ${location}.steps[${i}] is not a mapping`);
+                if (step.has('uses')) check(step.get('uses', true), path, `${location}.steps[${i}].uses`);
+              });
+            }
+          }
+          console.log(`Checked dependency pins in ${paths.length} workflow files`);
+          JS
+
+      - name: Test validator
+        run: node --test src/okf/validate.test.mts
+
+      - name: Type-check validator (no emit)
+        run: ./src/okf/node_modules/.bin/tsc --noEmit --project src/okf/tsconfig.json
+
+      # Coverage and blob pins are repository policy, not generic OKF rules.
+      # After reviewing a changed source and its concept, find its committed
+      # blob ID with git ls-tree HEAD -- <source-path> and update its quoted pin.
+      # A matching pin is not evidence of semantic correctness.
+      - name: Validate committed knowledge and source references
+        run: node src/okf/validate.mts --repo .
