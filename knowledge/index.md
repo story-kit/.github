@@ -11,3 +11,4 @@ description: "Knowledge for the story-kit org devops baseline."
 - [Org community defaults](community-defaults.md) - Issue forms, PR template, contributing guide and security policy inherited by every story-kit repository.
 - [Org settings](org-settings.md) - Live story-kit organization settings applied outside Git, with who applied them and how to read them back.
 - [Main protection](main-protection.md) - Rulesets and code owners that enforce owner review and integrity on main of story-kit/.github.
+- [Decision OKF gate](decision-gate.md) - PR check requiring that a PR to main which closes a Decision also adds or modifies an OKF concept.
