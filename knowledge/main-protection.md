@@ -8,7 +8,7 @@ sources:
   - resource: "https://github.com/story-kit/.github/blob/main/.github/rulesets/main-owner-review.json"
     x-sk-git-blob: "ed239cd4b397fab097fcfddf0799590b8b534495"
   - resource: "https://github.com/story-kit/.github/blob/main/.github/CODEOWNERS"
-    x-sk-git-blob: "9ba98e459ddd490365892f3988264f28913962a4"
+    x-sk-git-blob: "aae9f566afa91e543c26aedfdb090f4a50f9e96c"
 ---
 
 # Main protection
