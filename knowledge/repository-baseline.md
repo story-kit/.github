@@ -6,7 +6,7 @@ sources:
   - resource: "https://github.com/story-kit/.github/blob/main/README.md"
     x-sk-git-blob: "f09b503a3d7363e78fa679595f91cefc160d5735"
   - resource: "https://github.com/story-kit/.github/blob/main/AGENTS.md"
-    x-sk-git-blob: "6e1a8a73cd4b94c76e5557eb0a12df3d9b74d7bf"
+    x-sk-git-blob: "3e590ac8ee35d393d6b910246635014e881628db"
   - resource: "https://github.com/story-kit/.github/blob/main/.gitignore"
     x-sk-git-blob: "c2658d7d1b31848c3b71960543cb0368e56cd4c7"
 ---
