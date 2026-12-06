@@ -26,4 +26,4 @@ Files in this repository act as defaults for every story-kit repository that has
 - The [contributing guide](https://github.com/story-kit/.github/blob/main/CONTRIBUTING.md) states the issue → branch → PR → owner review flow.
 - The [security policy](https://github.com/story-kit/.github/blob/main/SECURITY.md) routes reports to GitHub private vulnerability reporting, which the org security configuration enables (see [org settings](org-settings.md)).
 
-A repository overrides a default by adding its own file. Deferred until needed: code of conduct, support and funding files, workflow templates and label sets.
+A repository overrides a default by adding its own file with the same name. Issue templates are the exception: any template or `config.yml` in a repository's own `.github/ISSUE_TEMPLATE/` replaces the whole default folder, so that repository must also copy any default forms and chooser config it still wants ([GitHub docs](https://docs.github.com/en/communities/setting-up-your-project-for-healthy-contributions/creating-a-default-community-health-file)). Deferred until needed: code of conduct, support and funding files, workflow templates and label sets.
