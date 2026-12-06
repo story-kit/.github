@@ -1,6 +1,6 @@
 /**
  * Bounded OKF 0.3 validator, ported from haichi-co/.github@22c33ba7488ffda56d67e127465a5bc1d546e96b
- * (haichi-co/.github#17) with the story-kit URL prefix and x-sk- extension prefix.
+ * (haichi-co/.github#17) with the x-sk- extension prefix. The source URL prefix is derived from the repository (x-sk-repository or GITHUB_REPOSITORY).
  * The generic scan never resolves a reference against the filesystem.
  * Repo mode adds local policy using Git metadata, not source-file reads.
  * Assumes a trusted checkout without concurrent untrusted writers.
@@ -32,7 +32,7 @@ type Entry = { href: string; description: string };
 type Inventory = Map<string, 'file' | 'directory'>;
 type Target = { kind: 'internal' | 'missing' | 'external' | 'invalid'; path?: string };
 type Blob = { mode: string; oid: string };
-const PREFIX = 'https://github.com/story-kit/.github/blob/main/';
+const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const cmp = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const absent = (v: unknown) => v == null || v === '' || (Array.isArray(v) && v.length === 0);
 const mapping = (v: unknown): v is Meta => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -259,6 +259,14 @@ function inspectDocument(doc: Markdown, inventory: Inventory, emit: Emit): Entry
     if (!mapping(value)) { warn('usage-window-format', field + ' must be a mapping.'); return; }
     timestamp(value.from, field + '.from'); timestamp(value.to, field + '.to');
   };
+  // x-sk-decision records the Decision issue number(s) a concept documents (see knowledge/decision-gate.md).
+  if (doc.concept && Object.hasOwn(m, 'x-sk-decision')) {
+    const value = m['x-sk-decision'];
+    const numbers = Array.isArray(value) ? value : [value];
+    const valid = numbers.length > 0 && numbers.every(n => Number.isSafeInteger(n) && (n as number) > 0) &&
+      new Set(numbers).size === numbers.length;
+    if (!valid) fail('decision-key', 'x-sk-decision must be a positive integer issue number or a list of distinct ones.');
+  }
   walk(ast, n => { const href = link(n, defs); if (href !== undefined) checkRef(href, n.type); });
 
   const entries: Entry[] = [];
@@ -346,13 +354,30 @@ function inspectDocument(doc: Markdown, inventory: Inventory, emit: Emit): Entry
   return entries;
 }
 
+type Resolved = { prefix: string } | { code: 'repository-unknown' | 'repository-format'; message: string };
+/**
+ * Resolve the source URL prefix: `x-sk-repository` in the root index frontmatter, else
+ * GITHUB_REPOSITORY, else `repository-unknown`. A value that is not `<owner>/<name>` is `repository-format`.
+ */
+export function resolveRepository(indexMeta: Meta | undefined, env: Record<string, string | undefined>): Resolved {
+  const keyed = indexMeta !== undefined && Object.hasOwn(indexMeta, 'x-sk-repository');
+  const value: unknown = keyed ? indexMeta['x-sk-repository'] : env.GITHUB_REPOSITORY;
+  if (!keyed && !nonempty(value)) {
+    return { code: 'repository-unknown', message: 'Set x-sk-repository: <owner>/<name> in the root index.md or run with GITHUB_REPOSITORY.' };
+  }
+  if (typeof value !== 'string' || !REPOSITORY.test(value)) {
+    return { code: 'repository-format', message: 'Repository must be <owner>/<name> matching ' + REPOSITORY.source + '.' };
+  }
+  return { prefix: 'https://github.com/' + value + '/blob/main/' };
+}
+
 function excluded(path: string): boolean {
   return path.startsWith('profile/') || path.startsWith('knowledge/') ||
     path.startsWith('src/okf/') || path === '.github/workflows/validate-okf.yml';
 }
-function canonicalPath(url: unknown): string | undefined {
-  if (!nonempty(url) || !url.startsWith(PREFIX)) return;
-  const suffix = url.slice(PREFIX.length);
+function canonicalPath(url: unknown, base: string): string | undefined {
+  if (!nonempty(url) || !url.startsWith(base)) return;
+  const suffix = url.slice(base.length);
   try {
     const parts = suffix.split('/').map(decodeURIComponent);
     if (parts.some(part => !part || part === '.' || part === '..' || /[\/\\\u0000-\u001f\u007f]/u.test(part))) return;
@@ -414,9 +439,10 @@ function gitMetadata(root: string, emit: Emit): Map<string, Blob> | undefined {
 }
 
 function inspectRepo(root: string, inventory: Inventory, docs: Map<string, Markdown>,
-  index: Entry[], emit: Emit): void {
+  index: Entry[], env: Record<string, string | undefined>, emit: Emit): void {
   const blobs = gitMetadata(root, emit);
   if (!blobs) return;
+  const resolved = resolveRepository(docs.get('index.md')?.metadata, env);
   const fail = (path: string, code: string, message: string) => emit(path, code, 'policy', message);
   const concepts = new Map([...docs].filter(([, doc]) => doc.concept));
   const listed = new Set<string>();
@@ -443,6 +469,13 @@ function inspectRepo(root: string, inventory: Inventory, docs: Map<string, Markd
     }
   }
   for (const path of concepts.keys()) if (!listed.has(path)) fail('index.md', 'index-incomplete', 'List concept ' + path + ' exactly once.');
+  // Without a usable repository no source URL can be checked; report once rather than per source.
+  if ('code' in resolved) { if (docs.has('index.md')) fail('index.md', resolved.code, resolved.message); return; }
+  // Coverage is opt-in: only `x-sk-coverage: true` in the root index enables it; absent or false disables it.
+  const flag = docs.get('index.md')?.metadata['x-sk-coverage'];
+  if (flag !== undefined && typeof flag !== 'boolean')
+    fail('index.md', 'coverage-flag', 'x-sk-coverage must be the boolean true or false.');
+  const coverage = flag === true;
   const seen = new Map<string, string>();
   for (const [path, doc] of concepts) {
     // Check actual scalar style so a numeric-looking blob cannot silently lose its string identity.
@@ -450,7 +483,7 @@ function inspectRepo(root: string, inventory: Inventory, docs: Map<string, Markd
     const yamlEntries = isSeq(srcNode) ? srcNode.items : [srcNode];
     for (const [i, source] of items(doc.metadata.sources).entries()) {
       const where = 'sources[' + i + ']';
-      const sourcePath = mapping(source) ? canonicalPath(source.resource) : undefined;
+      const sourcePath = mapping(source) ? canonicalPath(source.resource, resolved.prefix) : undefined;
       if (!sourcePath) { fail(path, 'source-url', where + ' requires exact canonical GitHub blob/main URL.'); continue; }
       if (seen.has(sourcePath)) fail(path, 'duplicate-source', sourcePath + ' also mapped by ' + seen.get(sourcePath) + '.');
       else seen.set(sourcePath, path);
@@ -461,13 +494,15 @@ function inspectRepo(root: string, inventory: Inventory, docs: Map<string, Markd
       const rawPin = mapping(source) ? source['x-sk-git-blob'] : undefined;
       const node = yamlEntries[i];
       const pin = isMap(node) ? node.get('x-sk-git-blob', true) : undefined;
+      // Without coverage a pin is optional, but a pin that is present must still be well formed.
+      if (!coverage && rawPin === undefined) continue;
       if (typeof rawPin !== 'string' || !/^[a-f0-9]{40}$/.test(rawPin) ||
           !isScalar(pin) || !['QUOTE_DOUBLE', 'QUOTE_SINGLE'].includes(pin.type ?? '')) {
         fail(path, 'blob-pin-format', where + ' requires quoted 40-hex x-sk-git-blob.');
-      } else if (blob && rawPin !== blob.oid) fail(path, 'stale-blob', sourcePath + ' changed; review concept and pin ' + blob.oid + '.');
+      } else if (coverage && blob && rawPin !== blob.oid) fail(path, 'stale-blob', sourcePath + ' changed; review concept and pin ' + blob.oid + '.');
     }
   }
-  for (const [path, blob] of blobs) {
+  if (coverage) for (const [path, blob] of blobs) {
     if (!excluded(path) && ['100644', '100755'].includes(blob.mode) && !seen.has(path))
       fail(path, 'coverage-missing', 'Tracked regular source must be mapped by exactly one concept.');
   }
@@ -478,7 +513,7 @@ function inspectRepo(root: string, inventory: Inventory, docs: Map<string, Markd
   }
 }
 
-export function validate(args: string[]): { exit: number; diagnostics: Diagnostic[] } {
+export function validate(args: string[], env: Record<string, string | undefined> = process.env): { exit: number; diagnostics: Diagnostic[] } {
   const diagnostics: Diagnostic[] = [];
   const emit: Emit = (path, code, kind, message) => diagnostics.push({ path, code, class: kind, message });
   const [mode, supplied] = args;
@@ -496,7 +531,7 @@ export function validate(args: string[]): { exit: number; diagnostics: Diagnosti
           const entries = inspectDocument(doc, inventory, emit);
           if (doc.path === 'index.md') index = entries;
         }
-        if (mode === '--repo') inspectRepo(explicit, inventory, documents, index, emit);
+        if (mode === '--repo') inspectRepo(explicit, inventory, documents, index, env, emit);
       } else if (mode === '--repo' && diagnostics.some(d => d.code === 'root-directory')) {
         // Missing knowledge is explicit local policy, not invalid invocation.
         const d = diagnostics.find(d => d.path === 'knowledge' && d.code === 'root-directory');

@@ -1,6 +1,8 @@
 /**
  * Decision OKF PR gate, ported from attention-spa/newsq@4b8a247d83834ac43c5ca65ddf36e81c0f5db80e
- * (src/okf/decision-pr-gate.ts). Rule unchanged; the bundle check calls this repo's validator.
+ * (src/okf/decision-pr-gate.ts). The bundle check calls this repo's validator. The satisfying
+ * condition differs from the source: story-kit/.github#23 (Decision B) requires an added or
+ * changed `x-sk-decision` record per closed Decision (story-kit/.github#43).
  */
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
@@ -14,13 +16,15 @@ export type Issue = {
   issueType: { name: string } | null;
   repository: { nameWithOwner: string };
 };
-export type ChangedFile = { filename: string; status: string };
+export type ChangedFile = { filename: string; status: string; previous?: string };
 export type ClosingInfo = { baseBranch: string; defaultBranch: string; issues: Issue[] };
 export type DecisionApi = {
   closingInfo(): Promise<ClosingInfo>;
   subIssues(number: number): Promise<Issue[]>;
   parentIssue(number: number): Promise<Issue | null>;
   changedFiles(): Promise<ChangedFile[]>;
+  /** Content of a file at the PR base revision; undefined when the file does not exist there. */
+  baseFile(path: string): Promise<string | undefined>;
 };
 export type Snapshot = { read(path: string): Promise<string | undefined> };
 export type GateResult = { passed: boolean; decisions: number[]; bundles: string[]; errors: string[] };
@@ -38,7 +42,7 @@ function object(value: unknown, label: string): Record<string, unknown> {
 
 function issue(value: unknown, expectedRepository: string): Issue {
   const data = object(value, 'GitHub issue');
-  if (!Number.isSafeInteger(data.number) || (data.number as number) < 1 ||
+  if (typeof data.number !== 'number' || !Number.isSafeInteger(data.number) || data.number < 1 ||
       (data.state !== 'OPEN' && data.state !== 'CLOSED') ||
       (data.body !== null && typeof data.body !== 'string') ||
       !Object.hasOwn(data, 'issueType') ||
@@ -50,6 +54,7 @@ function issue(value: unknown, expectedRepository: string): Issue {
       remoteRepo.nameWithOwner.toLowerCase() !== expectedRepository.toLowerCase()) {
     throw new Error('Cross-repository Decision hierarchy is not yet supported: ' + String(remoteRepo.nameWithOwner));
   }
+  // Every field of Issue was checked above; the cast only restates that on the object.
   return data as Issue;
 }
 
@@ -60,7 +65,7 @@ function page(value: unknown, label: string, repository: string): { items: Issue
       (info.hasNextPage && (typeof info.endCursor !== 'string' || !info.endCursor))) {
     throw new Error(label + ': incomplete pagination metadata');
   }
-  return { items: data.nodes.map(node => issue(node, repository)), cursor: info.hasNextPage ? info.endCursor as string : null };
+  return { items: data.nodes.map(node => issue(node, repository)), cursor: info.hasNextPage && typeof info.endCursor === 'string' ? info.endCursor : null };
 }
 
 export function validScope(raw: string): string {
@@ -80,7 +85,7 @@ export function scopesInBody(body: string | null): string[] {
     if (delimiter) { fence = fence === delimiter ? undefined : (fence ?? delimiter); continue; }
     if (fence) continue;
     const match = /^OKF bundle:\s*(.*?)\s*$/.exec(line);
-    if (match) found.push(validScope(match[1]));
+    if (match) found.push(validScope(match[1] ?? ''));
   }
   return [...new Set(found)];
 }
@@ -89,7 +94,8 @@ function scopesForPath(nodes: Issue[]): string[] {
   // Reject malformed explicit declarations anywhere along a relevant Decision's ancestry.
   const declarations = nodes.map(node => scopesInBody(node.body));
   for (let n = declarations.length - 1; n >= 0; n--) {
-    if (declarations[n].length) return declarations[n];
+    const declared = declarations[n];
+    if (declared?.length) return declared;
   }
   return [DEFAULT_BUNDLE];
 }
@@ -104,12 +110,41 @@ function frontmatter(content: string): string[] | undefined {
 function hasScalar(lines: string[] | undefined, key: string): boolean {
   if (!lines) return false;
   const matches = lines.filter(line => line.startsWith(key + ':'));
-  if (matches.length !== 1) return false;
-  const raw = matches[0].slice(key.length + 1).replace(/\s+#.*$/, '').trim();
+  const [only] = matches;
+  if (matches.length !== 1 || only === undefined) return false;
+  const raw = only.slice(key.length + 1).replace(/\s+#.*$/, '').trim();
   if (!raw || /^(?:null|~|true|false|\d+(?:\.\d+)?)$/i.test(raw) ||
       /^[\[\]{},!|>&*]/.test(raw)) return false;
   if (/^(['"]).*\1$/.test(raw)) return raw.length > 2;
   return !/^['"]/.test(raw) && !/:\s/.test(raw);
+}
+
+/**
+ * Decision numbers recorded by `x-sk-decision` in frontmatter lines: a positive integer, a flow list
+ * `[23, 24]` or a block list. Anything else (missing, duplicated key, quoted, malformed) records nothing.
+ */
+export function decisionNumbers(lines: string[] | undefined): number[] {
+  if (!lines) return [];
+  const key = 'x-sk-decision:';
+  const at = lines.map((line, n) => line.startsWith(key) ? n : -1).filter(n => n >= 0);
+  const [start] = at;
+  const first = start === undefined ? undefined : lines[start];
+  if (at.length !== 1 || start === undefined || first === undefined) return [];
+  const raw = first.slice(key.length).replace(/\s+#.*$/, '').trim();
+  const parts: string[] = [];
+  if (raw) {
+    const flow = /^\[(.*)\]$/.exec(raw);
+    const list = flow?.[1];
+    parts.push(...(list !== undefined ? (list.trim() ? list.split(',') : []) : [raw]).map(x => x.trim()));
+  } else {
+    for (const line of lines.slice(start + 1)) {
+      const item = /^\s+-\s+(\S+)\s*(?:#.*)?$/.exec(line);
+      if (!item) break;
+      parts.push(item[1] ?? '');
+    }
+  }
+  if (!parts.length || !parts.every(x => /^[1-9]\d{0,14}$/.test(x))) return [];
+  return parts.map(Number);
 }
 
 function qualifies(file: ChangedFile, bundle: string): boolean {
@@ -146,7 +181,7 @@ export async function evaluateDecisionPr(api: DecisionApi, snapshot: Snapshot): 
   async function fullPath(path: Issue[]): Promise<Issue[]> {
     const parents: Issue[] = [];
     const seen = new Set(path.map(node => node.number));
-    let current = path[0];
+    let current = path[0]!; // decisionPaths entries are never empty
     for (let depth = 0; depth < LIMIT; depth++) {
       const parent = await api.parentIssue(current.number);
       if (parent === null) return [...parents.reverse(), ...path];
@@ -158,28 +193,47 @@ export async function evaluateDecisionPr(api: DecisionApi, snapshot: Snapshot): 
     throw new Error('Issue parent chain exceeds inspection limit');
   }
   const fullPaths = await Promise.all(decisionPaths.map(fullPath));
-  const bundles = [...new Set(fullPaths.flatMap(scopesForPath))].sort();
+  const decisions = [...new Set(decisionPaths.map(nodes => nodes.at(-1)!.number))].sort((a, b) => a - b);
+  // Each Decision is required in the bundles of its own (nearest-ancestor) scope.
+  const required = new Map<string, Set<number>>();
+  fullPaths.forEach((path, n) => {
+    const decision = decisionPaths[n]!.at(-1)!.number;
+    for (const bundle of scopesForPath(path)) {
+      required.set(bundle, (required.get(bundle) ?? new Set()).add(decision));
+    }
+  });
+  const bundles = [...required.keys()].sort();
   const changes = await api.changedFiles();
   const errors: string[] = [];
+  // A record counts only when this PR adds or changes it: the head version carries the Decision
+  // number and the base version of the same file (the previous path for a rename) does not. A new
+  // file is base-absent; a pure rename or whitespace-only edit of a recorded concept stays recorded.
+  async function records(change: ChangedFile, bundle: string): Promise<Set<number>> {
+    if (!qualifies(change, bundle)) return new Set();
+    const file = await snapshot.read(change.filename);
+    const head = file !== undefined && hasScalar(frontmatter(file), 'type')
+      ? decisionNumbers(frontmatter(file)) : [];
+    if (!head.length) return new Set();
+    const before = change.status === 'added' ? undefined : await api.baseFile(change.previous ?? change.filename);
+    const base = new Set(before === undefined ? [] : decisionNumbers(frontmatter(before)));
+    return new Set(head.filter(number => !base.has(number)));
+  }
   for (const bundle of bundles) {
     const index = await snapshot.read(bundle + 'index.md');
     if (!index || !hasScalar(frontmatter(index), 'okf_version')) {
       errors.push(bundle + ': invalid or missing OKF root index.md');
       continue;
     }
-    let updated = false;
+    const missing = new Set(required.get(bundle));
     for (const change of changes) {
-      if (!qualifies(change, bundle)) continue;
-      const file = await snapshot.read(change.filename);
-      if (file && hasScalar(frontmatter(file), 'type')) { updated = true; break; }
+      if (!missing.size) break;
+      for (const number of await records(change, bundle)) missing.delete(number);
     }
-    if (!updated) errors.push(bundle + ': no added/modified/renamed OKF concept in PR');
+    for (const number of [...missing].sort((a, b) => a - b)) {
+      errors.push(bundle + ': no added/changed OKF concept records x-sk-decision: ' + number);
+    }
   }
-  return {
-    passed: errors.length === 0,
-    decisions: [...new Set(decisionPaths.map(nodes => nodes.at(-1)!.number))].sort((a, b) => a - b),
-    bundles, errors,
-  };
+  return { passed: errors.length === 0, decisions, bundles, errors };
 }
 
 const CLOSING_QUERY = 'query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){defaultBranchRef{name} pullRequest(number:$number){baseRefName closingIssuesReferences(first:100,after:$after){nodes{number state body issueType{name} repository{nameWithOwner}} pageInfo{hasNextPage endCursor}}}}}';
@@ -194,13 +248,15 @@ export class GitHubDecisionApi implements DecisionApi {
   private readonly token: string;
   private readonly fetcher: typeof fetch;
   constructor(repository: string, number: number, token: string,
-    fetcher: typeof fetch = fetch, apiUrl = 'https://api.github.com') {
+    fetcher: typeof fetch = fetch, apiUrl: string = 'https://api.github.com') {
     const parts = repository.split('/');
-    if (parts.length !== 2 || parts.some(x => !/^[A-Za-z0-9_.-]+$/.test(x)) ||
+    const [owner, repo] = parts;
+    if (parts.length !== 2 || owner === undefined || repo === undefined || parts.some(x => !/^[A-Za-z0-9_.-]+$/.test(x)) ||
         !Number.isSafeInteger(number) || number < 1 || !token) {
       throw new Error('Invalid GitHub repository, PR number or read token');
     }
-    [this.owner, this.repo] = parts;
+    this.owner = owner;
+    this.repo = repo;
     this.number = number;
     this.token = token;
     this.fetcher = fetcher;
@@ -248,7 +304,7 @@ export class GitHubDecisionApi implements DecisionApi {
       const result = page(pr.closingIssuesReferences, 'closingIssuesReferences', this.owner + '/' + this.repo);
       issues.push(...result.items);
       if (issues.length > LIMIT) throw new Error('Too many PR closing issues');
-      if (!result.cursor) return { baseBranch: pr.baseRefName, defaultBranch: branch.name as string, issues };
+      if (!result.cursor) return { baseBranch: pr.baseRefName, defaultBranch: branch.name, issues };
       cursor = result.cursor;
     }
     throw new Error('Incomplete PR closing-issue pagination');
@@ -287,16 +343,39 @@ export class GitHubDecisionApi implements DecisionApi {
         if (typeof file.filename !== 'string' || typeof file.status !== 'string') {
           throw new Error('Incomplete changed-file metadata');
         }
-        files.push({ filename: file.filename, status: file.status });
+        if (file.previous_filename !== undefined && typeof file.previous_filename !== 'string') {
+          throw new Error('Incomplete changed-file metadata');
+        }
+        files.push({ filename: file.filename, status: file.status,
+          ...(file.previous_filename === undefined ? {} : { previous: file.previous_filename }) });
       }
       if (items.length < PAGE_SIZE) return files;
     }
     throw new Error('PR changed-file pagination reached GitHub API limit');
   }
+
+  private baseSha?: string;
+
+  async baseFile(path: string): Promise<string | undefined> {
+    const repo = this.endpoint + '/repos/' + this.owner + '/' + this.repo;
+    if (!this.baseSha) {
+      const base = object(object(await this.request(repo + '/pulls/' + this.number), 'Pull request').base, 'PR base');
+      if (typeof base.sha !== 'string' || !/^[0-9a-f]{40}$/.test(base.sha)) throw new Error('Missing PR base revision');
+      this.baseSha = base.sha;
+    }
+    const url = repo + '/contents/' + path.split('/').map(encodeURIComponent).join('/') + '?ref=' + this.baseSha;
+    const response = await this.fetcher(url, { headers: {
+      Authorization: 'Bearer ' + this.token, Accept: 'application/vnd.github.raw+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    } });
+    if (response.status === 404) return undefined;
+    if (!response.ok) throw new Error('GitHub API read failed: HTTP ' + response.status);
+    return response.text();
+  }
 }
 
 /** Apply the existing OKF structural validator (bundle mode) to every required root. */
-export function validateBundleStructure(bundle: string, checkout = process.cwd()): void {
+export function validateBundleStructure(bundle: string, checkout: string = process.cwd()): void {
   const validator = fileURLToPath(new URL('./validate.mts', import.meta.url));
   const result = spawnSync(process.execPath,
     [validator, '--bundle', resolve(checkout, validScope(bundle))],
@@ -307,7 +386,7 @@ export function validateBundleStructure(bundle: string, checkout = process.cwd()
   }
 }
 
-export function checkoutSnapshot(directory = process.cwd()): Snapshot {
+export function checkoutSnapshot(directory: string = process.cwd()): Snapshot {
   const root = resolve(directory);
   return {
     async read(path: string): Promise<string | undefined> {
@@ -336,10 +415,10 @@ async function main(): Promise<void> {
   if (!eventPath || !token) throw new Error('GITHUB_EVENT_PATH/GITHUB_TOKEN missing');
   const event = object(JSON.parse(await readFile(eventPath, 'utf8')) as unknown, 'GitHub event');
   const repo = object(event.repository, 'Event repository');
-  if (typeof repo.full_name !== 'string' || !Number.isSafeInteger(event.number)) {
+  if (typeof repo.full_name !== 'string' || typeof event.number !== 'number' || !Number.isSafeInteger(event.number)) {
     throw new Error('GitHub PR event lacks repository/number');
   }
-  const api = new GitHubDecisionApi(repo.full_name, event.number as number, token);
+  const api = new GitHubDecisionApi(repo.full_name, event.number, token);
   const outcome = await evaluateDecisionPr(api, checkoutSnapshot());
   if (!outcome.passed) throw new Error('Decision OKF gate: ' + outcome.errors.join('; ') +
     ' (Decision issues: ' + outcome.decisions.join(', ') + ')');

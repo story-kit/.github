@@ -41,6 +41,8 @@ The operator can request either mode. Reuse existing issues before creating dupl
 5. Recheck the plan for missing prerequisites, circular or unnecessary blockers, duplicated work, protected surfaces, and test coverage. If a leaf is not ready, refine or split it **before** assigning implementation.
 6. Maintain the plan in the owning GitHub issue and native issue graph. Issue artifacts or separate documents may assist analysis, but must not replace the issue graph as the executable source of truth.
 
+When delegating leaves to sub-agents, follow [orchestration](references/orchestration.md).
+
 ## Execution
 
 Complete **one independently verifiable implementation unit at a time**, regardless of execution autonomy:
@@ -60,6 +62,7 @@ Complete **one independently verifiable implementation unit at a time**, regardl
 - An operator may explicitly extend autonomous execution **beyond the original issue**, including named siblings, multiple roots, or a broader queue. Apply the same unit-by-unit verification and gating to the expanded scope.
 - Autonomy does not imply parallelism. Launch subagents or overlapping implementation only when separately authorized and ownership/integration boundaries are explicit.
 - Work only within the active session and available execution environment unless an actual authorized scheduler or runner is configured. Do not promise unattended work after the session ends.
+- **Milestone mode:** when the operator assigns a native milestone, follow [milestones](references/milestones.md).
 
 ## Completion and handoff
 
