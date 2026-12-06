@@ -120,7 +120,16 @@ const generic: Generic[] = [
     'd.md': doc('type: Reference\nx-sk-decision:'),
   }, exit: 1, expected: [['decision-key', 'spec']] },
 ];
-for (const fixture of generic) test('bundle: ' + fixture.name, () => temp(root => {
+// Case-only names cannot coexist on case-insensitive filesystems (Windows and default macOS), so probe for one.
+const caseInsensitive = temp(root => {
+  writeFileSync(join(root, 'probe.md'), '');
+  return existsSync(join(root, 'PROBE.md'));
+});
+const skipReason = (fixture: Generic): string | undefined =>
+  fixture.name === 'case-only collisions warned' && caseInsensitive
+    ? 'case-insensitive filesystem cannot hold case-only names'
+    : undefined;
+for (const fixture of generic) test('bundle: ' + fixture.name, { skip: skipReason(fixture) }, () => temp(root => {
   for (const [path, data] of Object.entries(fixture.files)) write(root, path, data);
   const result = run('--bundle', root, fixture.exit, fixture.expected);
   if (fixture.name === 'YAML 1.2 type on') assert.ok(!result.diagnostics.some(d => d.code === 'not-concept'));
