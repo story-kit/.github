@@ -389,6 +389,14 @@ function canonicalPath(url: unknown, base: string): string | undefined {
   } catch { return; }
 }
 
+// Git reports the toplevel with forward slashes on Windows, so compare resolved paths and fold case on win32.
+function samePath(a: string, b: string): boolean {
+  const x = resolve(a), y = resolve(b);
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+// Git for Windows rejects Node's null device path (the `\\.\nul` form), so use the Windows device name.
+const nullDevice = process.platform === 'win32' ? 'NUL' : devNull;
+
 function gitMetadata(root: string, emit: Emit): Map<string, Blob> | undefined {
   // Direct argv, no shell, no target code execution, no optional index writes.
   // The explicit Git checkout is trusted. Disable fsmonitor and ignore untracked dependencies.
@@ -398,12 +406,12 @@ function gitMetadata(root: string, emit: Emit): Map<string, Blob> | undefined {
     // Do not inherit repository overrides, injected configuration, or credentials.
     env: {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
-      GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull,
+      GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: nullDevice,
       GIT_CONFIG_COUNT: '0', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
     },
   });
   try {
-    if (git(['rev-parse', '--show-toplevel']).trim() !== root ||
+    if (!samePath(git(['rev-parse', '--show-toplevel']).trim(), root) ||
         git(['rev-parse', '--show-object-format']).trim() !== 'sha1') {
       emit('.', 'git-root', 'setup', 'Supply the root of a SHA-1 Git checkout.');
       return;
