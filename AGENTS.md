@@ -4,6 +4,7 @@
 - **Owner fallback, never silent.** If `agent-hachi` cannot perform an operation (for example, owner-only org settings) and there is no other way, an agent may use the owner's credentials. Say so explicitly in the session, and sign every record created under them (comment, issue, PR body, commit message) with a final line such as `— Claude Opus 5.5 (agent) via Claude Code, acting under @dddominikk credentials`. Never use another identity, and never hide which identity acted. Decided in #16 (D10).
 - **Verify before writing.** Confirm the acting login (`gh api user`) before the first mutation in a session. Select the identity per command (for example `GH_TOKEN` from `gh auth token --user agent-hachi`) rather than switching the global active `gh` account.
 - **Attribution.** Commits are authored as `agent-hachi`; PRs and issues are opened as `agent-hachi`.
+- **Automation identity.** The `story-kit-reconciler` GitHub App (#55) is a sanctioned automation identity for baseline reconciliation (settings, security, vendor bumps). Its PRs go through the same review gate.
 - **Review gate.** Change via issue-linked topic branches and PRs, never direct pushes to `main`. The human owner is `dddominikk`, who personally reviews and approves a PR; agents never approve or merge as the owner. `agent-hachi` may merge as itself only after personal owner approval and passing required checks.
 - **No secrets** in issues, PRs, or committed files.
 
