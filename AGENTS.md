@@ -8,3 +8,7 @@
 - **No secrets** in issues, PRs, or committed files.
 
 Interim home: this file. Long-term these rules move into an OKF bundle served on a need-to-know basis via `index.md` (see the out-of-scope issue #12).
+
+## Milestone mode
+
+When the operator assigns a native milestone to pursue, the milestone description sets the latitude; if it names none, the default is PRs only. Follow the [milestones reference](https://github.com/story-kit/workflow/blob/main/skills/issue-lifecycle/references/milestones.md). Every PR still goes through the review gate above (decided in [#16](https://github.com/story-kit/.github/issues/16) D2). Record live changes in the milestone's review issue.
