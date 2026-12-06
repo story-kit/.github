@@ -11,6 +11,8 @@ on:
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 
 jobs:
   validate-okf:
@@ -82,8 +84,8 @@ jobs:
           console.log(`Checked dependency pins in ${paths.length} workflow files`);
           JS
 
-      - name: Test validator
-        run: node --test src/okf/validate.test.mts
+      - name: Test validator and Decision gate
+        run: node --test src/okf/validate.test.mts src/okf/decision-pr-gate.test.mts
 
       - name: Type-check validator (no emit)
         run: ./src/okf/node_modules/.bin/tsc --noEmit --project src/okf/tsconfig.json
@@ -94,3 +96,11 @@ jobs:
       # A matching pin is not evidence of semantic correctness.
       - name: Validate committed knowledge and source references
         run: node src/okf/validate.mts --repo .
+
+      # A PR to main that closes a Decision (directly or via sub-issues) must
+      # add or modify an OKF concept in the declared bundle (default knowledge/).
+      - name: Validate Decision-linked OKF changes
+        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node src/okf/decision-pr-gate.mts
