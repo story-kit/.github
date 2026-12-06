@@ -5,12 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { validate } from './validate.mts';
+import { resolveRepository, validate } from './validate.mts';
 
 const cli = fileURLToPath(new URL('./validate.mts', import.meta.url));
-const prefix = 'https://github.com/story-kit/.github/blob/main/';
+const prefix = 'https://github.com/story-kit/workflow/blob/main/';
 const doc = (meta = 'type: Reference', body = 'Content.') => '---\n' + meta + '\n---\n\n' + body + '\n';
-const index = (body = '# Concepts\n\n- [Example](example.md) - Example') => doc('okf_version: "0.3"', body);
+const index = (body = '# Concepts\n\n- [Example](example.md) - Example') => doc('okf_version: "0.3"\nx-sk-repository: story-kit/workflow', body);
 function write(root: string, name: string, data: string): void {
   const file = join(root, name);
   mkdirSync(dirname(file), { recursive: true });
@@ -27,11 +27,11 @@ function expectResult(result: Result, exit: number, expected: readonly [string, 
     assert.ok(result.diagnostics.some(d => d.code === code && d.class === kind), 'Missing ' + kind + ':' + code + ' ' + JSON.stringify(result.diagnostics));
 }
 function run(mode: '--bundle' | '--repo', root: string, exit: number, expected: readonly [string, string][] = []): Result {
-  const result = validate([mode, root]);
+  const result = validate([mode, root], {});
   expectResult(result, exit, expected);
   // Every fixture also exercises the public process exit contract and sorted diagnostics.
   const proc = spawnSync(process.execPath, [cli, mode, root], {
-    encoding: 'utf8', env: mode === '--bundle' ? { ...process.env, PATH: '' } : process.env,
+    encoding: 'utf8', env: mode === '--bundle' ? { ...process.env, PATH: '', GITHUB_REPOSITORY: '' } : { ...process.env, GITHUB_REPOSITORY: '' },
   });
   assert.ifError(proc.error);
   assert.equal(proc.status, exit, proc.stdout + proc.stderr);
@@ -100,6 +100,25 @@ const generic: Generic[] = [
     'example.md': doc('type: Attested Computation\nruntime: node\ncomputation: run.mjs\nattester: {resource: run.mjs}'),
     'run.mjs': 'throw new Error("Must never execute");',
   }, exit: 0 },
+  { name: 'x-sk-decision accepts an integer or a list of distinct integers', files: {
+    'example.md': doc('type: Reference\nx-sk-decision: 23'),
+    'other.md': doc('type: Reference\nx-sk-decision: [23, 24]'),
+    'index.md': index('# Concepts\n\n- [Example](example.md) - Example\n- [Other](other.md) - Other'),
+  }, exit: 0 },
+  { name: 'x-sk-decision rejects a string', files: { 'example.md': doc('type: Reference\nx-sk-decision: "23"') },
+    exit: 1, expected: [['decision-key', 'spec']] },
+  { name: 'x-sk-decision rejects zero', files: { 'example.md': doc('type: Reference\nx-sk-decision: 0') },
+    exit: 1, expected: [['decision-key', 'spec']] },
+  { name: 'x-sk-decision rejects negative and fractional numbers', files: {
+    'example.md': doc('type: Reference\nx-sk-decision: -3'),
+    'c.md': doc('type: Reference\nx-sk-decision: 1.5'),
+  }, exit: 1, expected: [['decision-key', 'spec']] },
+  { name: 'x-sk-decision rejects empty, duplicate and nested lists', files: {
+    'example.md': doc('type: Reference\nx-sk-decision: []'),
+    'b.md': doc('type: Reference\nx-sk-decision: [5, 5]'),
+    'c.md': doc('type: Reference\nx-sk-decision: [[5]]'),
+    'd.md': doc('type: Reference\nx-sk-decision:'),
+  }, exit: 1, expected: [['decision-key', 'spec']] },
 ];
 for (const fixture of generic) test('bundle: ' + fixture.name, () => temp(root => {
   for (const [path, data] of Object.entries(fixture.files)) write(root, path, data);
@@ -177,8 +196,11 @@ function initRepo(root: string): void {
     extra: '\n  - resource: ' + JSON.stringify(prefix + '.github/workflows/example.yml') +
       '\n    x-sk-git-blob: ' + JSON.stringify(oid(root, '.github/workflows/example.yml')),
   }));
-  write(root, 'knowledge/index.md', index());
+  write(root, 'knowledge/index.md', coverageIndex());
   commit(root);
+}
+function coverageIndex(flag = 'true', body = '# Concepts\n\n- [Example](example.md) - Example'): string {
+  return doc('okf_version: "0.3"\nx-sk-repository: story-kit/workflow' + (flag ? '\nx-sk-coverage: ' + flag : ''), body);
 }
 const original = (root: string) => readFileSync(join(root, 'knowledge/example.md'), 'utf8');
 const modify = (root: string, fn: (s: string) => string) => write(root, 'knowledge/example.md', fn(original(root)));
@@ -264,6 +286,63 @@ test('repo: committed source edit requires refreshed reviewed pin and supports e
   run('--repo', root, 0);
 }));
 
+function setFlag(root: string, flag: string): void {
+  write(root, 'knowledge/index.md', coverageIndex(flag));
+  commit(root);
+}
+test('repo: coverage flag absent or false skips coverage and stale pins', () => {
+  for (const flag of ['', 'false']) temp(root => {
+    initRepo(root);
+    setFlag(root, flag);
+    write(root, 'new.txt', 'unmapped');
+    write(root, 'source.txt', 'changed, pin now stale');
+    commit(root);
+    run('--repo', root, 0);
+    const diagnostics = validate(['--repo', root]).diagnostics;
+    assert.ok(!diagnostics.some(d => ['coverage-missing', 'stale-blob'].includes(d.code)));
+  });
+});
+test('repo: coverage flag true enforces coverage and stale pins', () => temp(root => {
+  initRepo(root);
+  write(root, 'new.txt', 'unmapped');
+  write(root, 'source.txt', 'changed');
+  commit(root);
+  run('--repo', root, 1, [['coverage-missing', 'policy'], ['stale-blob', 'policy']]);
+}));
+test('repo: coverage off still checks structure, sources and pin format', () => {
+  temp(root => {
+    initRepo(root); setFlag(root, '');
+    rmSync(join(root, 'source.txt')); commit(root);
+    run('--repo', root, 1, [['unknown-source', 'policy']]);
+  });
+  temp(root => {
+    initRepo(root); setFlag(root, 'false');
+    modify(root, s => s.replace(prefix + 'source.txt', prefix + 'profile/README.md')); commit(root);
+    run('--repo', root, 1, [['excluded-source', 'policy']]);
+  });
+  temp(root => {
+    initRepo(root); setFlag(root, 'false');
+    modify(root, s => s.replace(oid(root, 'source.txt'), 'not-a-hash')); commit(root);
+    run('--repo', root, 1, [['blob-pin-format', 'policy']]);
+  });
+  temp(root => {
+    initRepo(root); setFlag(root, 'false');
+    write(root, 'knowledge/second.md', doc('type: Reference\ndescription: Second')); commit(root);
+    run('--repo', root, 1, [['index-incomplete', 'policy']]);
+  });
+  temp(root => {
+    // A pin may be omitted entirely when coverage is off.
+    initRepo(root); setFlag(root, 'false');
+    modify(root, s => s.replace(/    x-sk-git-blob: "[^"]+"\n/, '')); commit(root);
+    run('--repo', root, 0);
+  });
+});
+for (const bad of ['"true"', '1', 'yes', '"false"', 'null', '[true]']) test('repo: invalid coverage flag ' + bad, () => temp(root => {
+  initRepo(root);
+  setFlag(root, bad);
+  run('--repo', root, 1, [['coverage-flag', 'policy']]);
+}));
+
 test('repo: scope and malformed invocation', () => temp(root => {
   expectResult(validate([]), 2, [['usage', 'setup']]);
   run('--bundle', join(root, 'missing'), 2, [['root-directory', 'setup']]);
@@ -293,3 +372,42 @@ test('repo: Git content filter is rejected before execution', () => temp(root =>
   run('--repo', root, 1, [['git-filter', 'safety']]);
   assert.equal(existsSync(marker), false);
 }));
+
+test('resolveRepository: index key wins over GITHUB_REPOSITORY', () => {
+  assert.deepEqual(resolveRepository({ 'x-sk-repository': 'a/b' }, { GITHUB_REPOSITORY: 'c/d' }),
+    { prefix: 'https://github.com/a/b/blob/main/' });
+});
+test('resolveRepository: GITHUB_REPOSITORY is used when the key is absent', () => {
+  assert.deepEqual(resolveRepository({}, { GITHUB_REPOSITORY: 'c/d' }), { prefix: 'https://github.com/c/d/blob/main/' });
+  assert.deepEqual(resolveRepository(undefined, { GITHUB_REPOSITORY: 'c/d' }), { prefix: 'https://github.com/c/d/blob/main/' });
+});
+test('resolveRepository: neither source gives repository-unknown', () => {
+  for (const env of [{}, { GITHUB_REPOSITORY: '' }])
+    assert.equal((resolveRepository({}, env) as { code: string }).code, 'repository-unknown');
+});
+test('resolveRepository: malformed values give repository-format', () => {
+  for (const bad of ['nodash', 'a/b/c', 'a b/c', '/b', 'a/', 5, true, ''])
+    assert.equal((resolveRepository({ 'x-sk-repository': bad }, {}) as { code: string }).code, 'repository-format', String(bad));
+  assert.equal((resolveRepository({}, { GITHUB_REPOSITORY: 'bad value' }) as { code: string }).code, 'repository-format');
+});
+test('repo: repository errors surface as policy diagnostics', () => {
+  temp(root => {
+    initRepo(root);
+    write(root, 'knowledge/index.md', coverageIndex().replace('x-sk-repository: story-kit/workflow\n', ''));
+    commit(root);
+    run('--repo', root, 1, [['repository-unknown', 'policy']]);
+    expectResult(validate(['--repo', root], { GITHUB_REPOSITORY: 'story-kit/workflow' }), 0);
+  });
+  temp(root => {
+    initRepo(root);
+    write(root, 'knowledge/index.md', coverageIndex().replace('story-kit/workflow', 'not valid'));
+    commit(root);
+    run('--repo', root, 1, [['repository-format', 'policy']]);
+  });
+  temp(root => {
+    initRepo(root);
+    write(root, 'knowledge/index.md', coverageIndex().replace('story-kit/workflow', 'other/repo'));
+    commit(root);
+    expectResult(validate(['--repo', root], {}), 1, [['source-url', 'policy']]);
+  });
+});

@@ -14,6 +14,7 @@ Before marking an implementation Task ready, confirm:
 - **Acceptance:** Concrete, falsifiable conditions that an independent reviewer can assess.
 - **Verification:** Exact existing test commands or reproducible checks when known; otherwise explicit observable/manual validation. Include relevant regression checks and CI requirements.
 - **Completion:** How to reconcile the PR, issue state, parent acceptance and durable documentation. Include rollback or safe recovery when modifying irreversible or production state.
+- **Tier and effort:** The planner sets the org issue field "Model tier" to `small`, `medium` or `frontier`, and the native Effort field to High, Medium or Low (rough size). Identify field options by name, never by color. Set the fields, not the body. See the [model tiers](https://github.com/story-kit/workflow/blob/main/knowledge/model-tiers.md) concept for what each tier means.
 
 If any indispensable item is missing, research the unknown, raise a Decision for a consequential choice, or split the Task. Do not mask an unclear architecture behind a broad instruction such as "implement the backend."
 
@@ -24,6 +25,23 @@ Split when it requires two or more independently reviewable outcomes, involves c
 Keep work together when separation would create a meaningless intermediate state, duplicated setup, or additional integration risk. Prefer one coherent change with its focused tests over separate "write code" and "write tests" issues unless test infrastructure is itself an independent unit.
 
 A task can be substantial yet ready if its interface is stable, scope is bounded, and its implementation and acceptance are explicit. Do not use estimates, arbitrary file counts, or model-specific token budgets as hard readiness thresholds.
+
+## Small-tier eligibility
+
+A leaf may be planned for the `small` tier only when all of these hold:
+
+- **Explicit acceptance:** Concrete, falsifiable acceptance conditions; no judgement is left to the implementer.
+- **Bounded file set:** Scope names the change surfaces, and the change stays inside them.
+- **No open Decision:** Every linked Decision is approved (see [decisions](decisions.md)).
+- **Planned test step:** Verification names an existing test command or a reproducible check.
+- **No live settings or secrets:** The leaf does not require changing live configuration, credentials or secret values.
+
+A leaf that fails any of these stays at its planned tier or moves up. Keep the leaf out of `small` rather than splitting it into more leaves to fit.
+
+## Tier selection
+
+- **When unsure, pick the higher tier.**
+- **A recommendation, not a mandate.** Orchestrators may move a leaf to a higher tier freely. Moving it to a lower tier requires a comment on the issue that says why.
 
 ## Suggested leaf issue structure
 
@@ -55,6 +73,8 @@ Use headings as needed; repository issue forms may already supply them. Avoid co
 ## Completion
 <PR/issue reconciliation and any documentation or rollback requirement.>
 ```
+
+Set the Model tier and Effort fields; don't repeat them in the body.
 
 ## Plan review
 

@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import {
-  checkoutSnapshot, evaluateDecisionPr, GitHubDecisionApi, scopesInBody, validScope, validateBundleStructure,
+  checkoutSnapshot, decisionNumbers, evaluateDecisionPr, GitHubDecisionApi, scopesInBody, validScope, validateBundleStructure,
   type Issue, type ChangedFile, type DecisionApi, type Snapshot,
 } from './decision-pr-gate.mts';
 
 const ROOT = '---\nokf_version: "0.2"\n---\n# Knowledge\n';
-const CONCEPT = '---\ntype: Convention\n---\n# Updated decision\n';
+const record = (...numbers: number[]) => '---\ntype: Convention\nx-sk-decision: [' + numbers.join(', ') + ']\n---\n# Updated decision\n';
+// Records every Decision number the tests below close, so tests of other behavior need not repeat the key.
+const CONCEPT = record(5, 9, 12, 16, 20, 22, 23, 34, 36);
 const tick = String.fromCharCode(96);
 const topic = (number: number, type = 'Task', state: Issue['state'] = 'OPEN', body: string | null = null): Issue =>
   ({ number, issueType: { name: type }, state, body, repository: { nameWithOwner: 'story-kit/.github' } });
@@ -20,6 +22,7 @@ type Fixture = {
   parents?: Record<number, Issue | null>;
   changed?: ChangedFile[];
   files?: Record<string, string>;
+  baseFiles?: Record<string, string>;
   base?: string;
   defaultBranch?: string;
   fail?: 'closing' | 'children' | 'files';
@@ -41,12 +44,13 @@ function fixture(f: Fixture = {}): { api: DecisionApi; snapshot: Snapshot } {
       if (f.fail === 'files') throw new Error('GitHub file API unavailable');
       return f.changed ?? [];
     },
+    async baseFile(name) { return f.baseFiles?.[name]; },
   };
   return { api, snapshot: { async read(name) { return files.get(name); } } };
 }
 
-const modified = (filename = 'knowledge/github.md', status = 'modified'): ChangedFile =>
-  ({ filename, status });
+const modified = (filename = 'knowledge/github.md', status = 'modified', previous?: string): ChangedFile =>
+  ({ filename, status, ...(previous ? { previous } : {}) });
 
 test('unrelated PRs, non-closing mentions and closed references do not require documentation', async () => {
   for (const f of [
@@ -60,11 +64,11 @@ test('unrelated PRs, non-closing mentions and closed references do not require d
   }
 });
 
-test('direct Decision requires changed, existing OKF concept in default bundle', async () => {
+test('direct Decision requires a changed concept recording it in the default bundle', async () => {
   const f: Fixture = { roots: [topic(5, 'Decision')] };
   let result = await evaluateDecisionPr(...Object.values(fixture(f)) as [DecisionApi, Snapshot]);
   assert.equal(result.passed, false);
-  assert.match(result.errors.join(' '), /knowledge\/.*no added/);
+  assert.match(result.errors.join(' '), /knowledge\/.*no added\/changed.*x-sk-decision: 5/);
   f.changed = [modified()];
   result = await evaluateDecisionPr(...Object.values(fixture(f)) as [DecisionApi, Snapshot]);
   assert.deepEqual({ passed: result.passed, decisions: result.decisions, bundles: result.bundles },
@@ -170,7 +174,7 @@ test('missing root index, malformed version and missing concept type fail closed
     const f = fixture({ roots: [topic(34, 'Decision')], files, changed: [modified()] });
     const r = await evaluateDecisionPr(f.api, f.snapshot);
     assert.equal(r.passed, false, JSON.stringify(files));
-    assert.match(r.errors[0], /invalid or missing OKF root/);
+    assert.match(r.errors[0]!, /invalid or missing OKF root/);
   }
   const invalid = fixture({ roots: [topic(34, 'Decision')], files: { 'knowledge/github.md': '---\ntitle: No type\n---' }, changed: [modified()] });
   assert.equal((await evaluateDecisionPr(invalid.api, invalid.snapshot)).passed, false);
@@ -236,8 +240,8 @@ test('GitHub API paginates closing issues, descendants and changed files', async
   assert.deepEqual((await api.subIssues(41)).map(x => x.number), [43, 45]);
   assert.equal((await api.changedFiles()).length, 101);
   assert.equal(requests.length, 4);
-  assert.equal(requests[0].after, null);
-  assert.equal(requests[1].after, 'next');
+  assert.equal(requests[0]!.after, null);
+  assert.equal(requests[1]!.after, 'next');
 });
 
 test('GitHub API reads parent scopes through native issue.parent', async () => {
@@ -304,4 +308,116 @@ test('snapshot does not read outside checkout or through symlinks', async () => 
     assert.equal(await snapshot.read('knowledge/missing.md'), undefined);
     await assert.rejects(() => snapshot.read('../private.md'), /Unsafe/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const gate = (f: Fixture) => { const x = fixture(f); return evaluateDecisionPr(x.api, x.snapshot); };
+
+test('a concept that changes without recording the Decision does not satisfy the gate', async () => {
+  const none = '---\ntype: Convention\n---\n# Edited\n';
+  const other = record(99);
+  for (const content of [none, other]) {
+    const result = await gate({ roots: [topic(50, 'Decision')], changed: [modified()],
+      files: { 'knowledge/github.md': content } });
+    assert.equal(result.passed, false);
+    assert.match(result.errors[0]!, /x-sk-decision: 50/);
+  }
+});
+
+test('adding x-sk-decision to an existing concept, or changing its number, satisfies the gate', async () => {
+  for (const before of ['---\ntype: Convention\n---\n# Edited\n', record(49)]) {
+    const result = await gate({ roots: [topic(50, 'Decision')], changed: [modified()],
+      files: { 'knowledge/github.md': record(50) }, baseFiles: { 'knowledge/github.md': before } });
+    assert.equal(result.passed, true);
+  }
+});
+
+test('a whitespace-only or body edit of an already-recorded concept does not satisfy the gate', async () => {
+  const base = record(50);
+  const spaced = '---\ntype: Convention\nx-sk-decision:    50   # same record\n---\n\n# Updated decision   \n\n';
+  for (const head of [spaced, base + 'More prose.\n', base.replace('[50]', '[ 50 ]')]) {
+    const result = await gate({ roots: [topic(50, 'Decision')], changed: [modified()],
+      files: { 'knowledge/github.md': head }, baseFiles: { 'knowledge/github.md': base } });
+    assert.equal(result.passed, false, head);
+  }
+});
+
+test('a pure rename of an already-recorded concept does not satisfy the gate', async () => {
+  const f: Fixture = { roots: [topic(50, 'Decision')],
+    changed: [modified('knowledge/new-name.md', 'renamed', 'knowledge/old-name.md')],
+    files: { 'knowledge/new-name.md': record(50) }, baseFiles: { 'knowledge/old-name.md': record(50) } };
+  assert.equal((await gate(f)).passed, false);
+  // A rename that also adds the record does satisfy it.
+  f.baseFiles = { 'knowledge/old-name.md': record(49) };
+  assert.equal((await gate(f)).passed, true);
+  // A concept renamed into the bundle from outside is judged against its previous location.
+  assert.equal((await gate({ ...f, changed: [modified('knowledge/new-name.md', 'renamed', 'elsewhere/x.md')],
+    baseFiles: { 'elsewhere/x.md': record(50) } })).passed, false);
+});
+
+test('a new file is base-absent, even if a file with the same name exists in another bundle', async () => {
+  const result = await gate({ roots: [topic(50, 'Decision')], changed: [modified('knowledge/n.md', 'added')],
+    files: { 'knowledge/n.md': record(50) }, baseFiles: { 'knowledge/n.md': record(50) } });
+  assert.equal(result.passed, true);
+});
+
+test('every closed Decision needs its own newly added record', async () => {
+  const f: Fixture = { roots: [topic(60, 'Decision'), topic(61, 'Decision')], changed: [modified()],
+    files: { 'knowledge/github.md': record(60) } };
+  let result = await gate(f);
+  assert.equal(result.passed, false);
+  assert.deepEqual(result.errors.length, 1);
+  assert.match(result.errors[0]!, /x-sk-decision: 61/);
+  f.changed = [modified(), modified('knowledge/second.md', 'added')];
+  f.files!['knowledge/second.md'] = record(61);
+  assert.equal((await gate(f)).passed, true);
+  // One concept may record both; a record already present at base for one of them does not count.
+  f.changed = [modified()];
+  f.files = { 'knowledge/github.md': record(60, 61) };
+  assert.equal((await gate(f)).passed, true);
+  f.baseFiles = { 'knowledge/github.md': record(61) };
+  result = await gate(f);
+  assert.equal(result.passed, false);
+  assert.match(result.errors[0]!, /x-sk-decision: 61/);
+});
+
+test('base content errors fail closed', async () => {
+  const x = fixture({ roots: [topic(50, 'Decision')], changed: [modified()], files: { 'knowledge/github.md': record(50) } });
+  x.api.baseFile = async () => { throw new Error('base unavailable'); };
+  await assert.rejects(() => evaluateDecisionPr(x.api, x.snapshot), /unavailable/);
+});
+
+test('decisionNumbers accepts integer, flow and block lists and rejects other shapes', () => {
+  const read = (...lines: string[]) => decisionNumbers(lines);
+  assert.deepEqual(read('x-sk-decision: 23'), [23]);
+  assert.deepEqual(read('x-sk-decision: [23, 24]'), [23, 24]);
+  assert.deepEqual(read('x-sk-decision: 23 # note'), [23]);
+  assert.deepEqual(read('x-sk-decision:', '  - 23', '  - 24', 'other: x'), [23, 24]);
+  for (const bad of [[], ['title: x'], ['x-sk-decision: "23"'], ['x-sk-decision: 0'], ['x-sk-decision: -1'],
+    ['x-sk-decision: 1.5'], ['x-sk-decision: []'], ['x-sk-decision: [1, x]'], ['x-sk-decision:'],
+    ['x-sk-decision: 1', 'x-sk-decision: 2'], ['x-sk-decision: #23']]) {
+    assert.deepEqual(read(...bad), [], bad.join('|'));
+  }
+  assert.deepEqual(decisionNumbers(undefined), []);
+});
+
+test('GitHub API reads base files at the PR base revision and previous filenames', async () => {
+  const sha = 'a'.repeat(40);
+  const urls: string[] = [];
+  const fakeFetch: typeof fetch = async url => {
+    const address = String(url);
+    urls.push(address);
+    if (address.includes('/files?')) {
+      return new Response(JSON.stringify([{ filename: 'knowledge/b.md', status: 'renamed', previous_filename: 'knowledge/a.md' }]), { status: 200 });
+    }
+    if (address.endsWith('/pulls/50')) return new Response(JSON.stringify({ base: { sha } }), { status: 200 });
+    if (address.includes('/contents/knowledge/gone.md')) return new Response('', { status: 404 });
+    if (address.includes('/contents/knowledge/broken.md')) return new Response('', { status: 500 });
+    return new Response('---\ntype: X\n---\n', { status: 200 });
+  };
+  const api = new GitHubDecisionApi('story-kit/workflow', 50, 'token', fakeFetch);
+  assert.deepEqual(await api.changedFiles(), [{ filename: 'knowledge/b.md', status: 'renamed', previous: 'knowledge/a.md' }]);
+  assert.equal(await api.baseFile('knowledge/a.md'), '---\ntype: X\n---\n');
+  assert.equal(await api.baseFile('knowledge/gone.md'), undefined);
+  await assert.rejects(() => api.baseFile('knowledge/broken.md'), /HTTP 500/);
+  assert.ok(urls.some(u => u.endsWith('/contents/knowledge/a.md?ref=' + sha)), urls.join('\n'));
 });
